@@ -48,10 +48,7 @@ const classesFilters = {
   horizontal: ['flex', 'flexChild', 'horizontal'],
   flex: ['flex', 'alignStart', 'alignEnd'],
   title: ['title', 'h1', 'h5'],
-  container: async () => {
-    await BdApi.Webpack.waitForModule(BdApi.Webpack.Filters.byKeys('wrapper', 'container'))
-    return BdApi.Webpack.getAllByKeys('wrapper', 'container').find(m => Object.keys(m).length === 2)
-  },
+  container: () => BdApi.Webpack.getAllByKeys('wrapper', 'container')?.find(m => Object.keys(m).length === 2),
   medium: ['md', 'hasLeading', 'container'],
   scroller: ['disableScrollAnchor', 'thin', 'fade'],
   look: ['button', 'lookBlank', 'colorBrand'],
@@ -60,13 +57,25 @@ const classesFilters = {
   visual: ['nonVisualMediaItemContainer', 'nonVisualMediaItem', 'visualMediaItemContainer'],
 }
 
+// FIX: some CSS modules are lazy-loaded by Discord. Previously a missing one made start() throw
+// (or hang forever), so no patch was applied until the plugin was toggled. Now missing modules
+// are replaced by {} and the caller retries later. Returns the list of missing keys.
 async function loadClasses() {
   const classModules = {}
+  const missing = []
   for (const key in classesFilters) {
-    if (typeof classesFilters[key] === 'function') {
-      classModules[key] = await classesFilters[key]()
-    } else {
-      classModules[key] = await BdApi.Webpack.getByKeys(...classesFilters[key])
+    try {
+      if (typeof classesFilters[key] === 'function') {
+        classModules[key] = await classesFilters[key]()
+      } else {
+        classModules[key] = BdApi.Webpack.getByKeys(...classesFilters[key])
+      }
+    } catch {
+      classModules[key] = null
+    }
+    if (classModules[key] == null) {
+      missing.push(key)
+      classModules[key] = {}
     }
   }
 
@@ -176,6 +185,8 @@ async function loadClasses() {
       nonVisualMediaItemContainer: classModules.visual.nonVisualMediaItemContainer,
     },
   }
+
+  return missing
 }
 
 let classes = {}
@@ -431,7 +442,16 @@ class MediaFavButton extends BdApi.React.Component {
   }
 
   componentDidMount() {
-    this.tooltipFav = BdApi.UI.createTooltip(this.tooltipFavRef.current, this.isFavorited ? plugin.instance.strings.media.removeFromFavorites : plugin.instance.strings.media.addToFavorites, { style: 'primary' })
+    const label = this.isFavorited ? plugin.instance.strings.media.removeFromFavorites : plugin.instance.strings.media.addToFavorites
+    const $el = this.tooltipFavRef.current
+    if (this.props.nativeTooltip && $el != null) {
+      // same tooltip as Discord's native one (used by the toolbar star), instead of BetterDiscord's
+      plugin.instance.attachDiscordTooltip($el)
+      $el.fmSetTooltip(label)
+      this.tooltipFav = { labelElement: { set textContent(text) { $el.fmSetTooltip(text) } } }
+    } else {
+      this.tooltipFav = BdApi.UI.createTooltip($el, label, { style: 'primary' })
+    }
     Dispatcher.subscribe('FM_FAVORITE_MEDIA', this.updateFavorite)
   }
 
@@ -3149,17 +3169,29 @@ module.exports = class FavoriteMedia {
     plugin = BdApi.Plugins.get('FavoriteMedia')
     this.settings = this.loadSettings()
 
-    await loadClasses()
-    loadEPS()
+    const missingClasses = await loadClasses()
+    try { loadEPS() } catch (err) { BdApi.Logger.error(this.meta.name, 'loadEPS failed:', err) }
 
-    this.patchExpressionPicker()
-    this.patchMessageContextMenu()
-    this.patchGIFTab()
-    this.patchClosePicker()
-    this.patchChannelTextArea()
-    this.patchMedias()
+    // FIX: one failing patch must not prevent the others from being applied
+    const safe = (name, fn) => {
+      try {
+        const res = fn.call(this)
+        if (res instanceof Promise) res.catch((err) => BdApi.Logger.error(this.meta.name, `${name} failed:`, err))
+      } catch (err) {
+        BdApi.Logger.error(this.meta.name, `${name} failed:`, err)
+      }
+    }
+    safe('patchExpressionPicker', this.patchExpressionPicker)
+    safe('patchMessageContextMenu', this.patchMessageContextMenu)
+    safe('patchGIFTab', this.patchGIFTab)
+    safe('patchClosePicker', this.patchClosePicker)
+    safe('patchChannelTextArea', this.patchChannelTextArea)
+    safe('patchMedias', this.patchMedias)
+    safe('observeVideos', this.observeVideos)
 
     BdApi.DOM.addStyle(this.meta.name, this.css)
+
+    if (missingClasses.length > 0) this.retryLoadClasses(missingClasses.length)
 
     const savedVersion = loadData('version')
     if (savedVersion !== this.meta.version && this.changelogs.length > 0) {
@@ -3174,11 +3206,438 @@ module.exports = class FavoriteMedia {
 
   stop() {
     this.contextMenu?.()
+    clearInterval(this.classesRetryInterval)
+    this.stopObservingVideos()
     BdApi.Patcher.unpatchAll(this.meta.name)
     Dispatcher.dispatch({ type: 'FM_UNPATCH_ALL' })
     Object.keys(mediasCache).forEach((url) => URL.revokeObjectURL(url))
 
     BdApi.DOM.removeStyle(this.meta.name)
+  }
+
+  // FIX: retry loading lazily-loaded CSS modules, then refresh the stylesheet
+  retryLoadClasses(missingCount) {
+    let tries = 0
+    clearInterval(this.classesRetryInterval)
+    this.classesRetryInterval = setInterval(async () => {
+      tries++
+      const missing = await loadClasses()
+      if (missing.length < missingCount) {
+        missingCount = missing.length
+        BdApi.DOM.removeStyle(this.meta.name)
+        BdApi.DOM.addStyle(this.meta.name, this.css)
+      }
+      if (missing.length === 0 || tries >= 60) clearInterval(this.classesRetryInterval)
+    }, 2000)
+  }
+
+  // FIX: the plugin starts at "idle", when the chat bar is already rendered. Mounted React fibers
+  // keep the unpatched component function, so the buttons only appeared after a remount.
+  // Swap the function on the mounted fibers and schedule a re-render of them.
+  refreshMountedTextAreas() {
+    try {
+      const patchedType = ChannelTextArea?.type
+      if (patchedType == null) return
+      const ALL_LANES = 0b0111111111111111111111111111111
+      const nodes = document.querySelectorAll(classes.textarea?.channelTextArea ? `.${classes.textarea.channelTextArea}` : '[class*="channelTextArea"]')
+      for (const node of nodes) {
+        let fiber = BdApi.ReactUtils.getInternalInstance(node)
+        while (fiber != null && fiber.elementType !== ChannelTextArea) fiber = fiber.return
+        if (fiber == null) continue
+
+        const targets = fiber.tag === 14 ? [fiber, fiber.child] : [fiber]
+        for (const target of targets) {
+          for (const f of [target, target?.alternate]) {
+            if (f == null) continue
+            if ((f !== fiber && f !== fiber.alternate || fiber.tag !== 14) && typeof f.type === 'function') f.type = patchedType
+            f.memoizedProps = { ...f.memoizedProps, __fmRefresh: Date.now() }
+            f.lanes |= ALL_LANES
+          }
+        }
+        for (let p = fiber.return; p != null; p = p.return) {
+          p.childLanes |= ALL_LANES
+          if (p.alternate) p.alternate.childLanes |= ALL_LANES
+        }
+        let owner = fiber.return
+        while (owner != null && typeof owner.stateNode?.forceUpdate !== 'function') owner = owner.return
+        owner?.stateNode.forceUpdate()
+      }
+    } catch (err) {
+      BdApi.Logger.warn(this.meta.name, 'Could not refresh mounted text areas:', err)
+    }
+  }
+
+  // FIX: Discord's new video player is no longer the patched MediaPlayer component, so the star
+  // button is injected from the DOM, inside the player's own top-right toolbar (edit / download)
+  // by cloning one of its buttons to get the exact same look. Falls back to a top-left button.
+  observeVideos() {
+    this.onVideoFavChange = ({ url }) => {
+      document.querySelectorAll('.fm-videoFavBtn').forEach(($b) => {
+        if (!$b.isConnected) return
+        if (MediaFavButton.checkSameUrl($b.dataset.fmUrl, url)) this.updateVideoFavButton($b)
+      })
+    }
+    Dispatcher.subscribe('FM_FAVORITE_MEDIA', this.onVideoFavChange)
+
+    let pending = new Set()
+    let scheduled = false
+    const flush = () => {
+      scheduled = false
+      const roots = pending
+      pending = new Set()
+      roots.forEach(($root) => {
+        if (!document.body.contains($root)) return
+        const medias = ['VIDEO', 'IMG'].includes($root.tagName) ? [$root] : $root.querySelectorAll('video, img')
+        medias.forEach(($m) => this.injectVideoFavButton($m, $m.tagName === 'VIDEO' ? 'video' : 'image'))
+      })
+    }
+    const queue = ($node) => {
+      if ($node?.nodeType !== 1 || $node.classList?.contains('fm-videoFavBtn')) return
+      const $acc = $node.closest?.('[id^="message-accessories-"]') ?? ($node.querySelector?.('video, img') ? $node : null)
+      if ($acc == null) return
+      pending.add($acc)
+      if (!scheduled) { scheduled = true; setTimeout(flush, 100) }
+    }
+
+    this.videoObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        m.addedNodes.forEach(queue)
+        if (m.removedNodes.length > 0 && this.fallbackRoots?.size > 0) {
+          for (const $c of [...this.fallbackRoots.keys()]) {
+            if (!$c.isConnected) this.removeFallbackFav($c)
+          }
+        }
+      }
+    })
+    this.videoObserver.observe(document.body, { childList: true, subtree: true })
+    this.onMediaHover = (e) => {
+      const $acc = e.target?.closest?.('[id^="message-accessories-"]')
+      if ($acc != null && $acc !== this.lastHoveredAccessories) { this.lastHoveredAccessories = $acc; queue($acc) }
+    }
+    this.onMediaClick = (e) => {
+      const $acc = e.target?.closest?.('[id^="message-accessories-"]')
+      if ($acc != null) setTimeout(() => queue($acc), 250) // spoiler revealed by a click
+    }
+    document.addEventListener('mouseover', this.onMediaHover, true)
+    document.addEventListener('click', this.onMediaClick, true)
+    document.querySelectorAll('[id^="message-accessories-"] video, [id^="message-accessories-"] img').forEach(queue)
+  }
+
+  stopObservingVideos() {
+    this.videoObserver?.disconnect()
+    this.videoObserver = null
+    if (this.onMediaHover) document.removeEventListener('mouseover', this.onMediaHover, true)
+    if (this.onMediaClick) document.removeEventListener('click', this.onMediaClick, true)
+    this.lastHoveredAccessories = null
+    if (this.onVideoFavChange) Dispatcher.unsubscribe('FM_FAVORITE_MEDIA', this.onVideoFavChange)
+    document.querySelectorAll('.fm-videoFavBtn').forEach(($b) => $b.remove())
+    document.querySelectorAll('.fm-tooltipLayer').forEach(($t) => $t.remove())
+    document.querySelectorAll('.fm-mediaFavFallback').forEach(($c) => this.removeFallbackFav($c))
+    for (const $c of [...(this.fallbackRoots?.keys() ?? [])]) this.removeFallbackFav($c)
+  }
+
+  // spoilers & obscured content are blurred until revealed
+  isMediaObscured($media) {
+    for (let $el = $media; $el != null && !$el.id?.startsWith('message-accessories-'); $el = $el.parentElement) {
+      // revealed spoilers keep "filter: blur(0px)" and the "obscured_" / "hiddenSpoiler_" classes: only a real blur
+      // or the "hidden_" / "hiddenMosaicItem_" classes mean the media is still hidden
+      const blur = /blur\(([\d.]+)px\)/.exec(getComputedStyle($el).filter)
+      if (blur != null && parseFloat(blur[1]) > 0) return true
+      if (/(^|\s)(hidden|hiddenMosaicItem)_/.test(typeof $el.className === 'string' ? $el.className : '')) return true
+    }
+    return false
+  }
+
+  injectVideoFavButton($video, type = 'video') {
+    if (!this.settings[type].enabled || !this.settings[type].showStar) return
+    if ($video.closest('[id^="message-accessories-"]') == null) return
+    if ($video.closest('.fm-videoFavBtn')) return
+
+    const $wrapper = this.getVideoWrapper($video)
+    if ($wrapper.querySelector('.fm-favBtn')) return // old player / GIF: handled by the React patch
+    if (this.isMediaObscured($video)) {
+      // spoiler / hidden content: no star until revealed (re-checked on hover)
+      $wrapper.querySelectorAll(':scope > .fm-mediaFavFallback').forEach(($c) => this.removeFallbackFav($c))
+      return
+    }
+    let url
+    if (type === 'video') {
+      if ($video.loop && $video.autoplay) return // GIFV: Discord's own GIF favorite
+      url = this.getVideoUrl($video, $wrapper)
+    } else {
+      const r = $video.getBoundingClientRect()
+      if (r.width < 60 || r.height < 60) return // emojis, avatars, small embed thumbnails
+      if ($wrapper.querySelector('video')) return // video poster
+      if (!/^https?:/.test($video.src)) return
+      url = cleanUrl(removeProxyUrl($video.src))
+      if (/\.(gif|webp|avif)($|\?|#)/i.test(url)) return // GIFs keep the original star
+    }
+    if (url == null) return
+
+    const toolbar = this.findVideoToolbar($video, $wrapper)
+    // look only at this media's own toolbar / box: in a mosaic, the wrapper's parent can hold several medias
+    if (toolbar?.$toolbar.querySelector('.fm-videoFavBtn')) return
+    const $fallback = [...$wrapper.children].find(($c) => $c.classList.contains('fm-mediaFavFallback'))
+    if ($fallback != null) {
+      if (toolbar == null) return // no toolbar available yet: keep the fallback
+      this.removeFallbackFav($fallback)
+    }
+
+    let $btn
+    if (toolbar != null) {
+      $btn = toolbar.$sample.cloneNode(true)
+      $btn.querySelectorAll('*').forEach(($e) => this.cleanClonedNode($e))
+      this.cleanClonedNode($btn)
+      const $svg = $btn.querySelector('svg')
+      if ($svg != null) {
+        $svg.setAttribute('viewBox', '0 0 24 24')
+        $svg.innerHTML = '<path fill="currentColor"></path>'
+      } else {
+        $btn.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor"></path></svg>'
+      }
+      $btn.classList.add('fm-videoFavBtn')
+      toolbar.$toolbar.insertBefore($btn, toolbar.$toolbar.firstChild)
+    } else {
+      // fallback (no toolbar): the plugin's original star, same look & hover animation as GIFs
+      const $container = document.createElement('div')
+      $container.className = 'fm-mediaFavFallback'
+      if (getComputedStyle($wrapper).position === 'static') $wrapper.style.position = 'relative'
+      $wrapper.appendChild($container)
+      const root = BdApi.ReactDOM.createRoot($container)
+      // React listens on $container (registered first), then this stops the event before the player
+      for (const ev of ['click', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'dblclick']) {
+        $container.addEventListener(ev, (e) => e.stopPropagation())
+      }
+      this.fallbackRoots ??= new Map()
+      this.fallbackRoots.set($container, root)
+      root.render(BdApi.React.createElement(MediaFavButton, type === 'video'
+        ? { nativeTooltip: true, type, url, poster: this.getVideoPoster($video, url), width: $video.videoWidth, height: $video.videoHeight, uploaded: /\/attachments\//.test(url), target: { current: $video } }
+        : { nativeTooltip: true, type, url, width: $video.naturalWidth, height: $video.naturalHeight, target: { current: $video } }))
+      return
+    }
+
+    $btn.dataset.fmUrl = url
+    $btn.dataset.fmType = type
+    $btn.setAttribute('role', 'button')
+    $btn.setAttribute('tabindex', '0')
+    for (const ev of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'dblclick']) {
+      $btn.addEventListener(ev, (e) => e.stopPropagation())
+    }
+    $btn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      this.toggleVideoFavorite($btn, $video)
+    })
+    $btn.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return
+      e.preventDefault()
+      e.stopPropagation()
+      this.toggleVideoFavorite($btn, $video)
+    })
+    this.attachDiscordTooltip($btn)
+    this.updateVideoFavButton($btn)
+  }
+
+  // Tooltip identical to Discord's native one (same markup & CSS classes as the edit/download
+  // buttons). Discord's React Tooltip can't be used here: it needs the app's layer context.
+  getNativeTooltipClasses() {
+    const find = (...keys) => { try { return BdApi.Webpack.getByKeys(...keys) ?? {} } catch { return {} } }
+    const L = find('tooltipLayer', 'caretIcon', 'tooltipContent')
+    const C = find('caret', 'caret--bottom', 'caret--center')
+    const T = find('defaultColor', 'body-sm/medium')
+    const themeEl = document.querySelector('.theme-dark, .theme-light, .theme-darker, .theme-midnight')
+    const theme = themeEl ? [...themeEl.classList].filter((c) => /^(theme-|images-)/.test(c)).join(' ') : 'theme-dark images-dark'
+    return {
+      layer: `${L.tooltipLayer ?? 'tooltipLayer_ZDdyhE'} ${theme}`,
+      tooltip: L.tooltip ?? 'tooltip_ZDdyhE',
+      caret: `${C.caret ?? 'caret_q722L8'} ${C['caret--bottom'] ?? 'caret--bottom_q722L8'} ${C['caret--center'] ?? 'caret--center_q722L8'}`,
+      caretIcon: L.caretIcon ?? 'caretIcon_ZDdyhE',
+      caretFill: L.caretFill ?? 'caretFill_ZDdyhE',
+      caretStroke: L.caretStroke ?? 'caretStroke_ZDdyhE',
+      content: L.tooltipContent ?? 'tooltipContent_ZDdyhE',
+      text: `${T.defaultColor ?? 'defaultColor_MMUIw6'} ${T['body-sm/medium'] ?? 'body-sm/medium_RAOoio'}`,
+    }
+  }
+
+  attachDiscordTooltip($btn) {
+    let $layer = null
+    let label = ''
+    const CARET_D = 'M10.3426 7.0715C9.14163 8.57272 6.85837 8.57272 5.65739 7.0715L0 -0.000244141L16 -0.000244141L10.3426 7.0715Z'
+    const STROKE_D = 'M9.93457 6.84546C8.93433 8.06766 7.06567 8.06766 6.06543 6.84546L0.0546875 -0.500244L15.9453 -0.500244L9.93457 6.84546Z'
+
+    const position = () => {
+      if ($layer == null) return
+      const r = $btn.getBoundingClientRect()
+      const $tip = $layer.querySelector('[role="tooltip"]')
+      // offset sizes: getBoundingClientRect would include the scale(0.95) of the show animation
+      const t = { width: $tip.offsetWidth, height: $tip.offsetHeight }
+      const left = Math.max(4, Math.min(window.innerWidth - t.width - 4, r.left + r.width / 2 - t.width / 2))
+      const top = r.top - t.height - 11 // native: 11px between tooltip box and button
+      $layer.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`
+    }
+    const hide = () => {
+      $layer?.remove()
+      $layer = null
+    }
+    const show = () => {
+      hide()
+      if (!$btn.isConnected || !label) return
+      const cl = this.getNativeTooltipClasses()
+      $layer = document.createElement('div')
+      $layer.className = `${cl.layer} fm-tooltipLayer`
+      $layer.style.cssText = 'position: fixed; left: 0px; top: 0px; visibility: visible;'
+      $layer.innerHTML = `<div class="fm-tooltipAnim" style="opacity: 0; transform: scale(0.95);"><div class="${cl.tooltip}" role="tooltip" data-position="top" data-mana-component="tooltip"><div class="${cl.caret}" style="position: absolute; top: calc(100% - 5px); left: 50%; right: auto; margin-left: -8px; width: 16px; height: 16px; pointer-events: none;"><svg width="16" height="10" viewBox="0 0 16 10" fill="none" xmlns="http://www.w3.org/2000/svg" class="${cl.caretIcon}"><path class="${cl.caretFill}" d="${CARET_D}"></path><mask id="fm_mask_tooltip_caret" maskUnits="userSpaceOnUse" x="0" y="-1" width="16" height="10" style="mask-type: alpha;"><path d="${CARET_D}" class="${cl.caretFill}"></path></mask><g mask="url(#fm_mask_tooltip_caret)"><path class="${cl.caretStroke}" d="${STROKE_D}"></path></g></svg></div><div class="${cl.content}"><div class="${cl.text}" data-text-variant="body-sm/medium"></div></div></div></div>`
+      $layer.querySelector('[data-text-variant]').textContent = label
+      document.body.append($layer)
+      position()
+      const $anim = $layer.firstChild
+      // Discord animates its tooltips with a spring (JS, no CSS class): curve measured frame by frame on a native tooltip
+      const spring = [[0,0],[4,0.1727],[15,0.4467],[21,0.626],[27,0.7652],[32,0.884],[39,0.9924],[46,1.0678],[53,1.1129],[59,1.1326],[66,1.133],[74,1.1174],[80,1.0957],[87,1.0712],[94,1.0473],[101,1.0261],[109,1.0068],[115,0.9948],[122,0.987],[129,0.9826],[136,0.9819],[143,0.9832],[150,0.9857],[164,0.9922],[178,0.9979],[191,1.0012],[205,1.0024],[219,1.0022],[233,1.0014],[240,1]]
+      // driven frame by frame through inline styles, like Discord: a compositor animation (element.animate) keeps the
+      // will-change layer rasterized at the small starting scale, which leaves the text blurry
+      const t0 = performance.now()
+      const frame = (now) => {
+        if (!$anim.isConnected) return
+        const t = now - t0
+        if (t >= 240) { $anim.style.opacity = '1'; $anim.style.transform = 'none'; return }
+        let k = 1
+        while (spring[k][0] < t) k++
+        const [ta, va] = spring[k - 1]
+        const [tb, vb] = spring[k]
+        const v = va + (vb - va) * (t - ta) / (tb - ta)
+        $anim.style.opacity = String(Math.min(1, v))
+        $anim.style.transform = `scale(${0.95 + 0.05 * v})`
+        requestAnimationFrame(frame)
+      }
+      requestAnimationFrame(frame)
+    }
+    $btn.fmSetTooltip = (text) => {
+      label = text
+      const $text = $layer?.querySelector('[data-text-variant]')
+      if ($text) { $text.textContent = text; position() }
+    }
+    $btn.addEventListener('mouseenter', show)
+    $btn.addEventListener('focus', show)
+    $btn.addEventListener('mouseleave', hide)
+    $btn.addEventListener('blur', hide)
+    // the toolbar can be removed while hovered: don't leave the tooltip behind
+    const check = setInterval(() => {
+      if (!$btn.isConnected) { hide(); clearInterval(check) }
+    }, 1000)
+  }
+
+  removeFallbackFav($container) {
+    try { this.fallbackRoots?.get($container)?.unmount() } catch { }
+    this.fallbackRoots?.delete($container)
+    $container.remove()
+  }
+
+  cleanClonedNode($e) {
+    for (const attr of ['href', 'download', 'target', 'rel', 'id', 'aria-label', 'aria-describedby', 'aria-labelledby', 'data-list-item-id']) {
+      $e.removeAttribute?.(attr)
+    }
+  }
+
+  updateVideoFavButton($btn) {
+    const fav = this.isFavorited($btn.dataset.fmType ?? 'video', $btn.dataset.fmUrl)
+    $btn.classList.toggle('fm-favorited', fav)
+    $btn.querySelector('path')?.setAttribute('d', fav ? 'M10.81 2.86c.38-1.15 2-1.15 2.38 0l1.89 5.83h6.12c1.2 0 1.71 1.54.73 2.25l-4.95 3.6 1.9 5.82a1.25 1.25 0 0 1-1.93 1.4L12 18.16l-4.95 3.6c-.98.7-2.3-.25-1.92-1.4l1.89-5.82-4.95-3.6a1.25 1.25 0 0 1 .73-2.25h6.12l1.9-5.83Z' : 'M2.07 10.94a1.25 1.25 0 0 1 .73-2.25h6.12l1.9-5.83c.37-1.15 2-1.15 2.37 0l1.89 5.83h6.12c1.2 0 1.71 1.54.73 2.25l-4.95 3.6 1.9 5.82a1.25 1.25 0 0 1-1.93 1.4L12 18.16l-4.95 3.6c-.98.7-2.3-.25-1.92-1.4l1.89-5.82-4.95-3.6Zm11.55-.25h5.26l-4.25 3.09 1.62 5-4.25-3.1-4.25 3.1 1.62-5-4.25-3.1h5.26l1.62-5 1.62 5Z')
+    if (fav) $btn.querySelector('path')?.removeAttribute('fill-rule')
+    else $btn.querySelector('path')?.setAttribute('fill-rule', 'evenodd')
+    const label = fav ? this.strings.media.removeFromFavorites : this.strings.media.addToFavorites
+    $btn.setAttribute('aria-label', label)
+    $btn.fmSetTooltip?.(label)
+  }
+
+  async toggleVideoFavorite($btn, $video) {
+    if ($btn.dataset.fmBusy) return
+    $btn.dataset.fmBusy = '1'
+    const url = $btn.dataset.fmUrl
+    const type = $btn.dataset.fmType ?? 'video'
+    const props = type === 'video'
+      ? {
+        type,
+        url,
+        poster: this.getVideoPoster($video, url),
+        width: $video.videoWidth,
+        height: $video.videoHeight,
+        uploaded: /\/attachments\//.test(url),
+        target: { current: $video },
+      }
+      : {
+        type,
+        url,
+        width: $video.naturalWidth,
+        height: $video.naturalHeight,
+        target: { current: $video },
+      }
+    try {
+      const fav = this.isFavorited(type, url)
+      await (fav ? MediaFavButton.unfavoriteMedia(props) : MediaFavButton.favoriteMedia(props))
+      Dispatcher.dispatch({ type: 'FM_FAVORITE_MEDIA', url })
+      this.updateVideoFavButton($btn)
+    } catch (err) {
+      BdApi.Logger.error(this.meta.name, 'Video favorite failed:', err)
+      BdApi.UI.showToast(`${this.meta.name}: ${err.message ?? err}`, { type: 'error' })
+    } finally {
+      delete $btn.dataset.fmBusy
+    }
+  }
+
+  // the player's overlay toolbar: clickable elements in the video's top-right corner
+  findVideoToolbar($video, $wrapper) {
+    const v = $video.getBoundingClientRect()
+    if (v.width === 0) return null
+    const $root = $wrapper.parentElement?.id?.startsWith('message-accessories-') ? $wrapper : ($wrapper.parentElement ?? $wrapper)
+    const items = [...$root.querySelectorAll('a, button, [role="button"]')].filter(($el) => {
+      if ($el.closest('.fm-videoFavBtn')) return false
+      const r = $el.getBoundingClientRect()
+      return r.width > 0 && r.width < 80 && r.top >= v.top - 4 && r.top - v.top < 70 && r.left > v.left + v.width / 2 && r.right <= v.right + 4
+    })
+    if (items.length === 0) return null
+    let $toolbar = items[0].parentElement
+    while ($toolbar != null && $toolbar !== $root && !items.every(($i) => $toolbar.contains($i))) $toolbar = $toolbar.parentElement
+    if ($toolbar == null) return null
+    if (items.length === 1) $toolbar = items[0].parentElement
+    let $sample = items[0]
+    while ($sample.parentElement != null && $sample.parentElement !== $toolbar) $sample = $sample.parentElement
+    if ($sample.parentElement !== $toolbar) return null
+    return { $toolbar, $sample }
+  }
+
+
+  getVideoWrapper($video) {
+    // highest ancestor that still has (about) the video's size: the player box
+    const vRect = $video.getBoundingClientRect()
+    let $wrapper = $video.parentElement
+    let $el = $wrapper
+    while ($el?.parentElement != null && !$el.parentElement.id?.startsWith('message-accessories-')) {
+      const r = $el.parentElement.getBoundingClientRect()
+      if (vRect.width === 0 || Math.abs(r.width - vRect.width) > 4 || r.height > vRect.height + 80) break
+      $el = $el.parentElement
+      $wrapper = $el
+    }
+    return $wrapper
+  }
+
+  getVideoUrl($video, $wrapper) {
+    const candidates = [$video.currentSrc, $video.src, $video.querySelector('source')?.src]
+    for (const c of candidates) {
+      if (c && /^https?:/.test(c)) return cleanUrl(removeProxyUrl(c))
+    }
+    const href = $wrapper.querySelector('a[href^="http"]')?.href
+    return href ? cleanUrl(removeProxyUrl(href)) : null
+  }
+
+  getVideoPoster($video, url) {
+    if ($video.poster) return $video.poster
+    try {
+      const u = new URL(url.replace('cdn.discordapp.com', 'media.discordapp.net'))
+      u.searchParams.set('format', 'webp')
+      return u.toString()
+    } catch {
+      return undefined
+    }
   }
 
   getLocaleStrings() {
@@ -3343,17 +3802,24 @@ module.exports = class FavoriteMedia {
         currentTextareaInput = findTextareaInput()
       }, 50)
     })
+
+    this.refreshMountedTextAreas()
   }
 
   async patchMedias() {
-    // Videos & Audios
-    const MediaPlayerModule = await BdApi.Webpack.waitForModule(m => m.Types?.VIDEO, { searchExports: true })
+    // Videos & Audios (old player, still used for audios; videos are handled by observeVideos)
+    // FIX: getModule instead of waitForModule, which never resolved and blocked images & files
+    const MediaPlayerModule = BdApi.Webpack.getModule(m => m.Types?.VIDEO, { searchExports: true })
     if (MediaPlayerModule == null) {
-      BdApi.Logger.error(this.meta.name, 'MediaPlayer module not found')
+      BdApi.Logger.warn(this.meta.name, 'MediaPlayer module not found')
     } else {
-      BdApi.Patcher.after(this.meta.name, MediaPlayerModule.prototype, 'renderPlayer', ({ props }, __, returnValue) => {
+      // upstream 1.13.42: the player now renders through renderPlayer (render kept as fallback for older builds)
+      const method = typeof MediaPlayerModule.prototype.renderPlayer === 'function' ? 'renderPlayer' : 'render'
+      BdApi.Patcher.after(this.meta.name, MediaPlayerModule.prototype, method, ({ props }, __, returnValue) => {
+        if (returnValue?.props?.children?.props?.children?.[1] == null) return
         const type = returnValue.props.children.props.children[1].type === 'audio' ? 'audio' : 'video'
         if (!this.settings[type].enabled || !this.settings[type].showStar) return
+        if (type === 'video') return // videos get the star in the player's toolbar (observeVideos)
 
         returnValue.props.children.props.children.push(BdApi.React.createElement(MediaFavButton, {
           type,
@@ -3390,7 +3856,11 @@ module.exports = class FavoriteMedia {
             data.src = returnValue.props.src
           }
 
-          if (!this.settings[data.type].enabled || !this.settings[data.type].showStar) return
+          if (data.type === 'image' || !this.settings[data.type].enabled || !this.settings[data.type].showStar) {
+            root.unmount()
+            $container.remove()
+            return
+          }
 
           root.render(BdApi.React.createElement(MediaFavButton, {
             type: data.type,
@@ -3402,13 +3872,22 @@ module.exports = class FavoriteMedia {
       })
     }
 
+    // children is sometimes a single element instead of an array (e.g. text file previews): normalize before pushing
+    const pushChild = (returnValue, child) => {
+      const props = returnValue?.props
+      if (props == null) return
+      const children = props.children
+      if (Array.isArray(children)) children.push(child)
+      else props.children = children == null ? [child] : [children, child]
+    }
+
     // Files
     const FileModule = await BdApi.Webpack.waitForModule(BdApi.Webpack.Filters.byStrings('fileName', 'fileSize', 'renderAdjacentContent', 'onContextMenu'), { defaultExport: false })
     if (FileModule == null) {
       BdApi.Logger.error(this.meta.name, 'File module not found')
     } else {
       BdApi.Patcher.after(this.meta.name, FileModule, 'A', (_, [props], returnValue) => {
-        returnValue.props.children.push(BdApi.React.createElement(MediaFavButton, {
+        pushChild(returnValue, BdApi.React.createElement(MediaFavButton, {
           type: 'file',
           name: getUrlName(props.fileName),
           url: cleanUrl(removeProxyUrl(props.url)),
@@ -3425,7 +3904,7 @@ module.exports = class FavoriteMedia {
       BdApi.Patcher.after(this.meta.name, FileRenderedModule, 'Ay', (_, [props], returnValue) => {
         if (props.item.type !== 'PLAINTEXT_PREVIEW') return
 
-        returnValue.props.children.push(BdApi.React.createElement(MediaFavButton, {
+        pushChild(returnValue, BdApi.React.createElement(MediaFavButton, {
           type: 'file',
           name: getUrlName(props.item.originalItem.filename),
           url: cleanUrl(removeProxyUrl(props.item.originalItem.url)),
@@ -3459,7 +3938,8 @@ module.exports = class FavoriteMedia {
     try {
       GIFPicker = await this.waitGIFPicker()
     } catch (err) {
-      BdApi.Logger.error(this.meta.name, 'GIFPicker module not found')
+      // the plugin was stopped (disabled / reloaded) before the GIF tab was ever opened: not an error
+      if (err?.message !== 'Plugin stopped') BdApi.Logger.error(this.meta.name, 'GIFPicker module not found', err)
       return
     }
 
@@ -3499,6 +3979,17 @@ module.exports = class FavoriteMedia {
     })
   }
 
+  // closest non-GIF <video> of the player that contains the right-clicked element (inside the message accessories)
+  findContextMenuVideo($target) {
+    for (let $el = $target; $el != null && !$el.id?.startsWith('message-accessories-'); $el = $el.parentElement) {
+      if ($el.tagName === 'VIDEO') return ($el.loop && $el.autoplay) ? null : $el
+      const videos = $el.querySelectorAll?.('video') ?? []
+      if (videos.length > 1) return null // reached a mosaic: the click wasn't inside one player
+      if (videos.length === 1) return (videos[0].loop && videos[0].autoplay) ? null : videos[0]
+    }
+    return null
+  }
+
   patchMessageContextMenu() {
     this.contextMenu = BdApi.ContextMenu.patch('message', (returnValue, props) => {
       if (props == null || returnValue.props?.children?.props?.children?.find(e => e?.props?.id === 'favoriteMedia')) return
@@ -3509,9 +4000,13 @@ module.exports = class FavoriteMedia {
         let type = null
         if (props.target.tagName === 'IMG' || (props.target.tagName === 'A' && props.target.nextSibling?.firstChild?.firstChild?.tagName === 'IMG')) type = 'image'
         else if (props.target.tagName === 'A' && props.target.nextSibling?.firstChild?.firstChild?.tagName === 'VIDEO') type = 'gif'
-        else if (props.target.parentElement.parentElement.firstElementChild.tagName === 'VIDEO') {
+        else if (props.target.parentElement?.parentElement?.firstElementChild?.tagName === 'VIDEO') {
           type = 'video'
           props.target = props.target.parentElement.parentElement.firstElementChild
+        } else if (this.findContextMenuVideo(props.target) != null) {
+          // FIX: new video player, the clicked element (controls / overlay) is deeper inside the player
+          type = 'video'
+          props.target = this.findContextMenuVideo(props.target)
         } else if (props.target.closest('[class*="wrapperAudio_"]')) {
           type = 'audio'
           props.target = props.target.closest('[class*="wrapperAudio_"]')
@@ -3538,8 +4033,11 @@ module.exports = class FavoriteMedia {
         } else if (data.type === 'gif') {
           data.src = props.target.nextSibling.firstChild?.src ?? props.target.nextSibling.firstChild?.firstChild?.src
         } else if (data.type === 'video') {
-          data.url = props.target.src
-          data.poster = props.target.poster
+          data.url = this.getVideoUrl(props.target, this.getVideoWrapper(props.target)) ?? props.target.src
+          data.poster = this.getVideoPoster(props.target, cleanUrl(removeProxyUrl(data.url)))
+          data.width = props.target.videoWidth
+          data.height = props.target.videoHeight
+          data.uploaded = /\/attachments\//.test(data.url)
         } else if (data.type === 'audio') {
           data.url = props.target.querySelector('audio').firstElementChild?.src
         } else if (data.type === 'file') {
@@ -3733,6 +4231,78 @@ module.exports = class FavoriteMedia {
 
   get css() {
     return `
+      .fm-videoFavBtn {
+        cursor: pointer;
+      }
+      .fm-videoFavBtn.fm-favorited {
+        color: var(--status-warning, #f0b232) !important;
+      }
+      .fm-tooltipLayer {
+        position: fixed;
+        z-index: 1002;
+        pointer-events: none;
+      }
+      .fm-tooltip {
+        position: relative;
+        max-width: 190px;
+        padding: 8px 12px;
+        border-radius: 8px;
+        background: var(--background-floating, var(--background-surface-highest, #111214));
+        color: var(--text-normal, #dbdee1);
+        box-shadow: var(--shadow-high, 0 8px 16px hsl(0 0% 0% / 0.24));
+        font-family: var(--font-primary);
+        font-size: 14px;
+        font-weight: 500;
+        line-height: 16px;
+        word-wrap: break-word;
+      }
+      .fm-tooltipPointer {
+        position: absolute;
+        top: 100%;
+        left: 50%;
+        margin-left: -5px;
+        width: 0;
+        height: 0;
+        border: 5px solid transparent;
+        border-top-color: var(--background-floating, var(--background-surface-highest, #111214));
+      }
+      .fm-mediaFavFallback {
+        position: absolute;
+        top: 0;
+        left: 0;
+        z-index: 100;
+        opacity: 0;
+        pointer-events: none;
+      }
+      *:hover > .fm-mediaFavFallback,
+      .fm-mediaFavFallback:focus-within {
+        opacity: 1;
+        pointer-events: auto;
+      }
+      /* outside of a GIF embed Discord's rules don't size the star: the icon collapsed to 0x0 (black dot) */
+      .fm-mediaFavFallback .fm-favBtn {
+        width: auto;
+        height: auto;
+      }
+      .fm-mediaFavFallback .fm-favBtn > [role="button"] {
+        width: auto;
+        height: auto;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .fm-mediaFavFallback .fm-favBtn svg {
+        width: 20px;
+        height: 20px;
+        min-width: 20px;
+        flex-shrink: 0;
+      }
+      *:hover > .fm-mediaFavFallback .${classes.gif.gifFavoriteButton1},
+      .fm-mediaFavFallback:focus-within .${classes.gif.gifFavoriteButton1} {
+        opacity: 1;
+        -webkit-transform: translateY(0);
+        transform: translateY(0);
+      }
       .category-input-color > input[type='color'] {
         opacity: 0;
         -webkit-appearance: none;
