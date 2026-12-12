@@ -1,7 +1,7 @@
 /**
  * @name FavoriteMedia
  * @description Allows to favorite GIFs, images, videos, audios and files.
- * @version 1.13.41
+ * @version 1.13.42
  * @author Dastan
  * @authorId 310450863845933057
  * @source https://github.com/Dastan21/BDAddons/blob/main/plugins/FavoriteMedia
@@ -3351,7 +3351,7 @@ module.exports = class FavoriteMedia {
     if (MediaPlayerModule == null) {
       BdApi.Logger.error(this.meta.name, 'MediaPlayer module not found')
     } else {
-      BdApi.Patcher.after(this.meta.name, MediaPlayerModule.prototype, 'render', ({ props }, __, returnValue) => {
+      BdApi.Patcher.after(this.meta.name, MediaPlayerModule.prototype, 'renderPlayer', ({ props }, __, returnValue) => {
         const type = returnValue.props.children.props.children[1].type === 'audio' ? 'audio' : 'video'
         if (!this.settings[type].enabled || !this.settings[type].showStar) return
 
