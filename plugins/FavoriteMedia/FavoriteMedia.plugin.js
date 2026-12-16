@@ -3737,13 +3737,20 @@ module.exports = class FavoriteMedia {
       BdApi.Patcher.after(this.meta.name, returnValue.type, 'type', (_, __, returnValue) => {
         if (returnValue.props?.children?.props?.children == null) return returnValue
 
-        const unpatch = BdApi.Patcher.after(this.meta.name, returnValue.props.children.props, "children", (_, __, returnValue) => {
-          unpatch()
+        // Wrap the render prop for every call (not only the first one): Discord calls it
+        // again on its own (e.g. on window resize when a video goes fullscreen), and a
+        // one-shot patch made the MediaPicker disappear and remount from the root.
+        const childrenProps = returnValue.props.children.props
+        const originalChildren = childrenProps.children
+        if (typeof originalChildren !== 'function' || originalChildren.__fmWrapped) return returnValue
+        const wrappedChildren = (...args) => {
+          const returnValue = originalChildren(...args)
           if (returnValue == null) return returnValue
 
           const body = BdApi.Utils.findInTree(returnValue, (el) => Array.isArray(el) && el.some(c => c?.type === "nav"), { walkable: ["props", "children"] })
           const head = BdApi.Utils.findInTree(body, (el) => Array.isArray(el) && el.some(e => e?.props?.["aria-selected"] !== void 0), { walkable: ["props", "children"] })
           if (head == null || body == null) return returnValue
+          if (head.some(e => typeof e?.props?.id === 'string' && e.props.id.startsWith('fm-'))) return returnValue
 
           try {
             const elementType = head[0].type.type
@@ -3753,8 +3760,9 @@ module.exports = class FavoriteMedia {
             if (this.settings.file.enabled) head.push(this.MediaTab('file', elementType))
 
             const activeMediaPickerType = EPS.useExpressionPickerStore.getState().activeView.replace('fm-', '')
-            if (ALL_TYPES.includes(activeMediaPickerType)) {
+            if (ALL_TYPES.includes(activeMediaPickerType) && !body.some(c => c?.key === 'fm-media-picker')) {
               body.push(BdApi.React.createElement(MediaPicker, {
+                key: 'fm-media-picker',
                 type: activeMediaPickerType,
                 settings: this.settings,
               }))
@@ -3762,7 +3770,10 @@ module.exports = class FavoriteMedia {
           } catch (err) {
             BdApi.Logger.error(this.meta.name, 'Error in ExpressionPicker patch:', err.message ?? err)
           }
-        })
+          return returnValue
+        }
+        wrappedChildren.__fmWrapped = true
+        childrenProps.children = wrappedChildren
       })
     })
   }
@@ -4233,6 +4244,15 @@ module.exports = class FavoriteMedia {
     return `
       .fm-videoFavBtn {
         cursor: pointer;
+      }
+      /* picker videos use Discord's GIF class (object-fit: cover): show the whole video in fullscreen */
+      [id^="fm-"][id$="-picker-tab-panel"] video:fullscreen {
+        object-fit: contain !important;
+        width: 100% !important;
+        height: 100% !important;
+        max-width: none !important;
+        max-height: none !important;
+        background-color: #000;
       }
       .fm-videoFavBtn.fm-favorited {
         color: var(--status-warning, #f0b232) !important;
