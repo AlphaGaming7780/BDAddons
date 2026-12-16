@@ -1660,7 +1660,6 @@ class MediaCard extends BdApi.React.Component {
           height: this.props.positions.height,
           ref: this.mediaRef,
           controls: this.state.showControls,
-          controlsList: "nofullscreen",
           style: !MediaFavButton.hasPreview(this.props.type) ? { position: 'absolute', bottom: '0', left: '0', 'z-index': '2' } : null,
           draggable: false,
           onError: this.onError,
