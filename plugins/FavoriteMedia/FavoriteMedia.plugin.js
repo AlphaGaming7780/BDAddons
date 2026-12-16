@@ -17,6 +17,7 @@ const path = require('path')
 const DEFAULT_BACKGROUND_COLOR = '#202225'
 const ALL_TYPES = ['image', 'video', 'audio', 'file']
 
+const FULLSCREEN_LABEL = () => (document.documentElement.lang || navigator.language || '').startsWith('fr') ? 'Plein écran' : 'Fullscreen'
 const StarSVG = (props) => BdApi.React.createElement('svg', { className: classes.gif.icon, ariaHidden: 'false', viewBox: '0 0 24 24', width: '20', height: '20' }, props.filled ? BdApi.React.createElement('path', { fill: 'currentColor', d: 'M10.81 2.86c.38-1.15 2-1.15 2.38 0l1.89 5.83h6.12c1.2 0 1.71 1.54.73 2.25l-4.95 3.6 1.9 5.82a1.25 1.25 0 0 1-1.93 1.4L12 18.16l-4.95 3.6c-.98.7-2.3-.25-1.92-1.4l1.89-5.82-4.95-3.6a1.25 1.25 0 0 1 .73-2.25h6.12l1.9-5.83Z' }) : BdApi.React.createElement('path', { fill: 'currentColor', 'fill-rule': 'evenodd', 'clip-rule': 'evenodd', d: 'M2.07 10.94a1.25 1.25 0 0 1 .73-2.25h6.12l1.9-5.83c.37-1.15 2-1.15 2.37 0l1.89 5.83h6.12c1.2 0 1.71 1.54.73 2.25l-4.95 3.6 1.9 5.82a1.25 1.25 0 0 1-1.93 1.4L12 18.16l-4.95 3.6c-.98.7-2.3-.25-1.92-1.4l1.89-5.82-4.95-3.6Zm11.55-.25h5.26l-4.25 3.09 1.62 5-4.25-3.1-4.25 3.1 1.62-5-4.25-3.1h5.26l1.62-5 1.62 5Z' }))
 const ImageSVG = () => BdApi.React.createElement('svg', { className: classes.icon.icon, ariaHidden: 'false', viewBox: '0 0 384 384', width: '24', height: '24' }, BdApi.React.createElement('path', { fill: 'currentColor', d: 'M341.333,0H42.667C19.093,0,0,19.093,0,42.667v298.667C0,364.907,19.093,384,42.667,384h298.667 C364.907,384,384,364.907,384,341.333V42.667C384,19.093,364.907,0,341.333,0z M42.667,320l74.667-96l53.333,64.107L245.333,192l96,128H42.667z' }))
 const VideoSVG = () => BdApi.React.createElement('svg', { className: classes.icon.icon, ariaHidden: 'false', viewBox: '0 0 298 298', width: '24', height: '24' }, BdApi.React.createElement('path', { fill: 'currentColor', d: 'M298,33c0-13.255-10.745-24-24-24H24C10.745,9,0,19.745,0,33v232c0,13.255,10.745,24,24,24h250c13.255,0,24-10.745,24-24V33zM91,39h43v34H91V39z M61,259H30v-34h31V259z M61,73H30V39h31V73z M134,259H91v-34h43V259z M123,176.708v-55.417c0-8.25,5.868-11.302,12.77-6.783l40.237,26.272c6.902,4.519,6.958,11.914,0.056,16.434l-40.321,26.277C128.84,188.011,123,184.958,123,176.708z M207,259h-43v-34h43V259z M207,73h-43V39h43V73z M268,259h-31v-34h31V259z M268,73h-31V39h31V73z' }))
@@ -1438,6 +1439,7 @@ class MediaCard extends BdApi.React.Component {
 
     this.changeControls = this.changeControls.bind(this)
     this.hideControls = this.hideControls.bind(this)
+    this.openFullscreen = this.openFullscreen.bind(this)
     this.sendMedia = this.sendMedia.bind(this)
     this.onDragStart = this.onDragStart.bind(this)
     this.onError = this.onError.bind(this)
@@ -1535,6 +1537,24 @@ class MediaCard extends BdApi.React.Component {
     if (this.state.showControls) this.changeControls(false)
   }
 
+  // FIX: fullscreen for favorite videos. The picker's own <video> keeps "nofullscreen" (upstream disabled it in a
+  // crash fix): the video is played in a separate overlay outside the picker, so closing the picker can't break it
+  openFullscreen(e) {
+    e?.preventDefault()
+    e?.stopPropagation()
+    const $current = this.state.showControls ? this.mediaRef?.current : null
+    const options = {
+      time: $current?.currentTime ?? 0,
+      volume: $current?.volume ?? (this.props.settings.mediaVolume / 100 || 0.1),
+      poster: this.state?.poster ?? this.props.poster,
+    }
+    $current?.pause()
+    if ($current?.currentSrc) return plugin.instance.openVideoFullscreen($current.currentSrc, options)
+    MediaPicker.refreshUrls([this.props.url]).then(([refreshedUrl]) => {
+      plugin.instance.openVideoFullscreen(getMediaFromCache(refreshedUrl.refreshed ?? refreshedUrl.original), options)
+    }).catch((err) => BdApi.Logger.error(plugin.name, err.message ?? err))
+  }
+
   onDragStart(e) {
     e.dataTransfer.setData('text/plain', JSON.stringify({ type: 'media', url: this.props.url }))
     e.dataTransfer.effectAllowed = 'move'
@@ -1630,6 +1650,19 @@ class MediaCard extends BdApi.React.Component {
             BdApi.React.createElement('path', { fill: 'currentColor', d: 'M490.667,405.333h-56.811C424.619,374.592,396.373,352,362.667,352s-61.931,22.592-71.189,53.333H21.333C9.557,405.333,0,414.891,0,426.667S9.557,448,21.333,448h270.144c9.237,30.741,37.483,53.333,71.189,53.333s61.931-22.592,71.189-53.333h56.811c11.797,0,21.333-9.557,21.333-21.333S502.464,405.333,490.667,405.333zM362.667,458.667c-17.643,0-32-14.357-32-32s14.357-32,32-32s32,14.357,32,32S380.309,458.667,362.667,458.667z' }),
             BdApi.React.createElement('path', { fill: 'currentColor', d: 'M490.667,64h-56.811c-9.259-30.741-37.483-53.333-71.189-53.333S300.736,33.259,291.477,64H21.333C9.557,64,0,73.557,0,85.333s9.557,21.333,21.333,21.333h270.144C300.736,137.408,328.96,160,362.667,160s61.931-22.592,71.189-53.333h56.811c11.797,0,21.333-9.557,21.333-21.333S502.464,64,490.667,64z M362.667,117.333c-17.643,0-32-14.357-32-32c0-17.643,14.357-32,32-32s32,14.357,32,32C394.667,102.976,380.309,117.333,362.667,117.333z' }),
             BdApi.React.createElement('path', { fill: 'currentColor', d: 'M490.667,234.667H220.523c-9.259-30.741-37.483-53.333-71.189-53.333s-61.931,22.592-71.189,53.333H21.333C9.557,234.667,0,244.224,0,256c0,11.776,9.557,21.333,21.333,21.333h56.811c9.259,30.741,37.483,53.333,71.189,53.333s61.931-22.592,71.189-53.333h270.144c11.797,0,21.333-9.557,21.333-21.333C512,244.224,502.464,234.667,490.667,234.667zM149.333,288c-17.643,0-32-14.357-32-32s14.357-32,32-32c17.643,0,32,14.357,32,32S166.976,288,149.333,288z' })
+          )
+        )
+        : null,
+      this.props.type === 'video'
+        ? BdApi.React.createElement('div', {
+          className: `show-controls fm-fullscreenBtn ${classes.gif.size}`,
+          tabindex: '-1',
+          role: 'button',
+          title: FULLSCREEN_LABEL(),
+          onClick: this.openFullscreen,
+        },
+          BdApi.React.createElement('svg', { className: classes.gif.icon, ariaHidden: 'false', viewBox: '0 0 24 24', width: '16', height: '16' },
+            BdApi.React.createElement('path', { fill: 'currentColor', d: 'M4 3a1 1 0 0 0-1 1v5a1 1 0 0 0 2 0V5h4a1 1 0 0 0 0-2H4Zm11 0a1 1 0 1 0 0 2h4v4a1 1 0 1 0 2 0V4a1 1 0 0 0-1-1h-5ZM5 15a1 1 0 1 0-2 0v5a1 1 0 0 0 1 1h5a1 1 0 1 0 0-2H5v-4Zm16 0a1 1 0 1 0-2 0v4h-4a1 1 0 1 0 0 2h5a1 1 0 0 0 1-1v-5Z' })
           )
         )
         : null,
@@ -3208,6 +3241,7 @@ module.exports = class FavoriteMedia {
     this.contextMenu?.()
     clearInterval(this.classesRetryInterval)
     this.stopObservingVideos()
+    this.closeVideoFullscreen()
     BdApi.Patcher.unpatchAll(this.meta.name)
     Dispatcher.dispatch({ type: 'FM_UNPATCH_ALL' })
     Object.keys(mediasCache).forEach((url) => URL.revokeObjectURL(url))
@@ -3334,6 +3368,54 @@ module.exports = class FavoriteMedia {
     document.querySelectorAll('.fm-tooltipLayer').forEach(($t) => $t.remove())
     document.querySelectorAll('.fm-mediaFavFallback').forEach(($c) => this.removeFallbackFav($c))
     for (const $c of [...(this.fallbackRoots?.keys() ?? [])]) this.removeFallbackFav($c)
+  }
+
+  openVideoFullscreen(src, { time = 0, volume = 0.1, poster } = {}) {
+    this.closeVideoFullscreen()
+    const $overlay = document.createElement('div')
+    $overlay.className = 'fm-fullscreen'
+    const $video = document.createElement('video')
+    $video.src = src
+    if (poster) $video.poster = poster
+    $video.controls = true
+    $video.autoplay = true
+    $video.setAttribute('controlsList', 'nofullscreen')
+    $video.volume = Math.min(1, Math.max(0, volume))
+    $video.addEventListener('loadedmetadata', () => { if (time > 0) $video.currentTime = time }, { once: true })
+    const $close = document.createElement('div')
+    $close.className = 'fm-fullscreenClose'
+    $close.setAttribute('role', 'button')
+    $close.innerHTML = '<svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M17.3 18.7a1 1 0 0 0 1.4-1.4L13.42 12l5.3-5.3a1 1 0 0 0-1.42-1.4L12 10.58l-5.3-5.3a1 1 0 0 0-1.4 1.42L10.58 12l-5.3 5.3a1 1 0 1 0 1.42 1.4L12 13.42l5.3 5.3Z"></path></svg>'
+    $close.addEventListener('click', () => this.closeVideoFullscreen())
+    $video.addEventListener('dblclick', () => this.closeVideoFullscreen())
+    $overlay.append($video, $close)
+    document.body.append($overlay)
+
+    this.fullscreenKeyHandler = (e) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      this.closeVideoFullscreen()
+    }
+    this.fullscreenChangeHandler = () => {
+      if (document.fullscreenElement == null && this.fullscreenOverlay?.dataset.fullscreen === 'true') this.closeVideoFullscreen()
+    }
+    document.addEventListener('keydown', this.fullscreenKeyHandler, true)
+    document.addEventListener('fullscreenchange', this.fullscreenChangeHandler)
+    this.fullscreenOverlay = $overlay
+    // the overlay already covers the window: real fullscreen is a bonus (it can be refused without a user gesture)
+    $overlay.requestFullscreen?.().then(() => { $overlay.dataset.fullscreen = 'true' }).catch(() => {})
+  }
+
+  closeVideoFullscreen() {
+    const $overlay = this.fullscreenOverlay
+    if ($overlay == null) return
+    this.fullscreenOverlay = null
+    document.removeEventListener('keydown', this.fullscreenKeyHandler, true)
+    document.removeEventListener('fullscreenchange', this.fullscreenChangeHandler)
+    $overlay.querySelector('video')?.pause()
+    if (document.fullscreenElement === $overlay) document.exitFullscreen?.().catch(() => {})
+    $overlay.remove()
   }
 
   // spoilers & obscured content are blurred until revealed
@@ -4341,6 +4423,41 @@ module.exports = class FavoriteMedia {
         -webkit-transform: none;
         transform: none;
         color: var(--interactive-text-hover);
+      }
+      .show-controls.fm-fullscreenBtn {
+        left: 40px;
+      }
+      .fm-fullscreen {
+        position: fixed;
+        inset: 0;
+        z-index: 10000;
+        background: #000;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .fm-fullscreen > video {
+        max-width: 100%;
+        max-height: 100%;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        outline: none;
+      }
+      .fm-fullscreenClose {
+        position: absolute;
+        top: 16px;
+        right: 16px;
+        padding: 6px;
+        border-radius: 8px;
+        cursor: pointer;
+        color: #fff;
+        background: rgb(0 0 0 / 0.5);
+        opacity: 0.6;
+        transition: opacity .15s ease;
+      }
+      .fm-fullscreenClose:hover {
+        opacity: 1;
       }
       div:hover > .show-controls {
         opacity: 1;
